@@ -1,0 +1,576 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>EIGENGRAU — a generative study in emergence</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@300;400;500;600&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+<style>
+/* ============================================================
+   EIGENGRAU — single-file Three.js generative study.
+   One GPU particle field (~60k points, ONE draw call) morphs
+   through five scroll-driven phases. All motion happens on the
+   GPU in the vertex shader: morph between shape targets + a
+   curl-noise flow field + cursor repulsion. No per-frame CPU
+   position writes, so it stays cheap.
+   ============================================================ */
+:root{
+  --void:#070709;          /* the dark the piece emerges from */
+  --void-2:#0d0e12;
+  --ash:#e8e9ee;           /* primary text — bone white */
+  --ash-dim:#7c8088;       /* eigengrau-grey */
+  --signal:#7df0ff;        /* one cold accent for UI ticks */
+  --warm:#ff7a52;          /* the climax warm, echoed in UI */
+  --disp:'Space Grotesk',sans-serif;
+  --mono:'Space Mono',monospace;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+html{scroll-behavior:auto}
+body{background:var(--void);color:var(--ash);font-family:var(--disp);font-weight:300;
+  -webkit-font-smoothing:antialiased;overflow-x:hidden;line-height:1.6;cursor:none}
+@media (max-width:820px){body{cursor:auto}}
+::selection{background:var(--signal);color:var(--void)}
+.mono{font-family:var(--mono);letter-spacing:.08em}
+
+/* custom cursor (also the "you can interact" hint) */
+#cdot,#cring{position:fixed;top:0;left:0;pointer-events:none;z-index:60;border-radius:50%;mix-blend-mode:difference}
+#cdot{width:5px;height:5px;background:var(--ash);transform:translate(-50%,-50%)}
+#cring{width:30px;height:30px;border:1px solid var(--ash);opacity:.5;transition:width .3s,height .3s,opacity .3s}
+#cring.big{width:62px;height:62px;opacity:.85}
+@media (max-width:820px){#cdot,#cring{display:none}}
+
+/* WebGL canvas sits fixed behind everything */
+#gl{position:fixed;inset:0;width:100vw;height:100vh;z-index:0;display:block}
+
+/* loader */
+#loader{position:fixed;inset:0;z-index:100;background:var(--void);display:flex;flex-direction:column;
+  align-items:center;justify-content:center;gap:26px;transition:opacity 1.2s ease,visibility 1.2s}
+#loader.done{opacity:0;visibility:hidden}
+.ld-mark{font-family:var(--disp);font-weight:300;font-size:clamp(34px,6vw,64px);letter-spacing:.42em;
+  text-transform:uppercase;text-indent:.42em;color:var(--ash)}
+.ld-sub{font-family:var(--mono);font-size:10px;letter-spacing:.4em;color:var(--ash-dim);text-transform:uppercase}
+.ld-bar{width:min(240px,60vw);height:1px;background:rgba(232,233,238,.14);overflow:hidden}
+.ld-fill{height:100%;width:0;background:var(--signal);transition:width .35s ease}
+.ld-pct{font-family:var(--mono);font-size:10px;letter-spacing:.3em;color:var(--ash-dim)}
+
+/* fixed chrome */
+.topbar{position:fixed;top:0;left:0;width:100%;z-index:40;display:flex;justify-content:space-between;align-items:center;
+  padding:22px clamp(20px,4vw,48px);mix-blend-mode:difference;color:#fff}
+.topbar .brand{font-family:var(--disp);font-weight:400;font-size:16px;letter-spacing:.34em;text-transform:uppercase}
+.topbar .tag{font-family:var(--mono);font-size:10px;letter-spacing:.2em;text-transform:uppercase;opacity:.7}
+@media (max-width:600px){.topbar .tag{display:none}}
+
+/* live telemetry HUD (the signature readout) */
+.hud{position:fixed;left:clamp(20px,4vw,48px);bottom:24px;z-index:40;font-family:var(--mono);color:var(--ash);
+  mix-blend-mode:difference;pointer-events:none;font-size:10px;letter-spacing:.12em}
+.hud .ph{font-family:var(--disp);font-weight:400;font-size:17px;letter-spacing:.06em;text-transform:uppercase;margin-bottom:9px}
+.hud .ph small{color:var(--signal);font-family:var(--mono);font-size:10px;letter-spacing:.2em;margin-right:8px}
+.hud .row{display:flex;gap:18px;color:var(--ash-dim)}
+.hud .row b{color:var(--ash);font-weight:400}
+@media (max-width:600px){.hud{font-size:9px}.hud .ph{font-size:14px}}
+
+.hint{position:fixed;right:clamp(20px,4vw,48px);bottom:26px;z-index:40;font-family:var(--mono);font-size:10px;
+  letter-spacing:.22em;text-transform:uppercase;color:var(--ash);mix-blend-mode:difference;opacity:.7;
+  transition:opacity .6s;text-align:right}
+.hint.hide{opacity:0}
+@media (max-width:600px){.hint{display:none}}
+
+/* ---- scroll STAGE: tall, transparent, lets the canvas show through ---- */
+#stage{position:relative;height:560vh;z-index:10}
+.chapter{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;justify-content:center;
+  padding:0 clamp(22px,8vw,140px);pointer-events:none}
+.chapter .inner{max-width:21ch;opacity:0;transform:translateY(28px);transition:opacity 1s ease,transform 1s ease;
+  will-change:opacity,transform}
+.chapter.on .inner{opacity:1;transform:none}
+.chapter:nth-child(even) .inner{margin-left:auto;text-align:right}
+.idx{font-family:var(--mono);font-size:11px;letter-spacing:.3em;color:var(--signal);text-transform:uppercase;
+  display:flex;align-items:center;gap:12px;margin-bottom:20px}
+.idx::before{content:'';width:30px;height:1px;background:var(--signal)}
+.chapter:nth-child(even) .idx{flex-direction:row-reverse}
+.h{font-family:var(--disp);font-weight:300;font-size:clamp(40px,7vw,104px);line-height:.98;letter-spacing:-.01em;
+  text-shadow:0 4px 50px rgba(7,7,9,.7)}
+.h em{font-style:italic;color:var(--ash-dim)}
+.p{font-size:clamp(15px,1.6vw,19px);color:var(--ash-dim);margin-top:22px;text-shadow:0 2px 20px rgba(7,7,9,.9)}
+
+/* ---- editorial: THE METHOD (opaque, scrolls over the canvas) ---- */
+.sheet{position:relative;z-index:20;background:var(--void);
+  box-shadow:0 -60px 120px 40px var(--void)}   /* soft seam so the canvas fades into the sheet */
+section.block{padding:clamp(90px,13vh,160px) clamp(22px,8vw,140px)}
+.eyebrow{font-family:var(--mono);font-size:11px;letter-spacing:.3em;text-transform:uppercase;color:var(--signal);
+  display:flex;align-items:center;gap:14px;margin-bottom:26px}
+.eyebrow::before{content:'';width:30px;height:1px;background:var(--signal)}
+.h-sec{font-family:var(--disp);font-weight:300;font-size:clamp(32px,5vw,68px);line-height:1.02;letter-spacing:-.01em;max-width:18ch}
+.h-sec em{font-style:italic;color:var(--ash-dim)}
+.sub{color:var(--ash-dim);font-size:clamp(15px,1.5vw,18px);max-width:50ch;margin-top:22px}
+.rv{opacity:0;transform:translateY(30px);transition:opacity .9s ease,transform .9s ease}
+.rv.in{opacity:1;transform:none}
+.rv.d1{transition-delay:.1s}.rv.d2{transition-delay:.2s}.rv.d3{transition-delay:.3s}
+
+.method{display:grid;grid-template-columns:repeat(4,1fr);gap:18px;margin-top:64px}
+@media (max-width:920px){.method{grid-template-columns:repeat(2,1fr)}}
+@media (max-width:560px){.method{grid-template-columns:1fr}}
+.mcard{border:1px solid rgba(232,233,238,.1);border-radius:3px;padding:26px;transition:border-color .4s,background .4s}
+.mcard:hover{border-color:rgba(125,240,255,.4);background:rgba(125,240,255,.03)}
+.mcard .n{font-family:var(--mono);font-size:11px;letter-spacing:.2em;color:var(--signal)}
+.mcard h4{font-family:var(--disp);font-weight:400;font-size:21px;margin:12px 0 9px;letter-spacing:.01em}
+.mcard p{font-size:13.5px;color:var(--ash-dim)}
+.mcard code{font-family:var(--mono);font-size:12px;color:var(--warm);background:rgba(255,122,82,.08);padding:1px 5px;border-radius:3px}
+
+.specs{display:grid;grid-template-columns:repeat(4,1fr);gap:30px;margin-top:70px;
+  border-top:1px solid rgba(232,233,238,.12);padding-top:46px}
+@media (max-width:760px){.specs{grid-template-columns:repeat(2,1fr);gap:40px 24px}}
+.spec .n{font-family:var(--disp);font-weight:300;font-size:clamp(40px,5.5vw,64px);line-height:1;letter-spacing:-.02em}
+.spec .n .u{font-size:.32em;color:var(--signal);font-family:var(--mono);letter-spacing:.04em;margin-left:5px}
+.spec .l{font-family:var(--mono);font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:var(--ash-dim);margin-top:12px}
+
+footer{position:relative;z-index:20;background:var(--void);padding:clamp(60px,9vh,110px) clamp(22px,8vw,140px) 46px;
+  border-top:1px solid rgba(232,233,238,.1)}
+.ft-top{display:flex;justify-content:space-between;flex-wrap:wrap;gap:30px;align-items:flex-end}
+.ft-mark{font-family:var(--disp);font-weight:300;font-size:clamp(30px,5vw,56px);letter-spacing:.3em;text-transform:uppercase;text-indent:.3em}
+.ft-note{font-family:var(--mono);font-size:11px;letter-spacing:.1em;color:var(--ash-dim);max-width:30ch;text-align:right}
+.ft-base{margin-top:48px;font-family:var(--mono);font-size:10px;letter-spacing:.14em;color:#4e525a;text-transform:uppercase;
+  display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px}
+</style>
+</head>
+<body>
+
+<canvas id="gl"></canvas>
+<div id="cdot"></div><div id="cring"></div>
+
+<div id="loader">
+  <div class="ld-mark">Eigengrau</div>
+  <div class="ld-sub">compiling the field</div>
+  <div class="ld-bar"><div class="ld-fill" id="ldFill"></div></div>
+  <div class="ld-pct" id="ldPct">0%</div>
+</div>
+
+<header class="topbar">
+  <div class="brand">Eigengrau</div>
+  <div class="tag">generative study · no.01</div>
+</header>
+
+<div class="hud" id="hud">
+  <div class="ph"><small id="hudIdx">00</small><span id="hudPhase">Void</span></div>
+  <div class="row"><span>PTS <b id="hudPts">—</b></span><span>DRAW <b>1</b></span><span><b id="hudFps">—</b> FPS</span></div>
+</div>
+<div class="hint" id="hint">move · click · scroll</div>
+
+<!-- ================= SCROLL STAGE (canvas shows through) ================= -->
+<main id="stage">
+  <section class="chapter" data-from="0.00" data-to="0.18" data-phase="0">
+    <div class="inner">
+      <div class="idx">00 — Void</div>
+      <h1 class="h">The colour you see <em>with your eyes closed.</em></h1>
+      <p class="p">Eigengrau — the uniform dark the visual system invents in the total absence of light. We start there: sixty thousand points, barely awake.</p>
+    </div>
+  </section>
+
+  <section class="chapter" data-from="0.20" data-to="0.38" data-phase="1">
+    <div class="inner">
+      <div class="idx">01 — Emergence</div>
+      <h2 class="h">Something resolves <em>out of the noise.</em></h2>
+      <p class="p">Drawn inward, the dust finds a centre and gathers into a sphere — order, briefly, winning against entropy.</p>
+    </div>
+  </section>
+
+  <section class="chapter" data-from="0.40" data-to="0.56" data-phase="2">
+    <div class="inner">
+      <div class="idx">02 — Form</div>
+      <h2 class="h">For a moment, <em>it holds a shape.</em></h2>
+      <p class="p">The cloud tightens onto a single clean surface. This is the stillest the field ever gets — and it does not last.</p>
+    </div>
+  </section>
+
+  <section class="chapter" data-from="0.58" data-to="0.76" data-phase="3">
+    <div class="inner">
+      <div class="idx">03 — Flux</div>
+      <h2 class="h">Then the field <em>takes it apart.</em></h2>
+      <p class="p">A curl-noise flow — divergence-free, like a fluid — threads through every point and pulls the form into ribbons of motion.</p>
+    </div>
+  </section>
+
+  <section class="chapter" data-from="0.80" data-to="1.00" data-phase="4">
+    <div class="inner">
+      <div class="idx">04 — Dissolution</div>
+      <h2 class="h">And returns it <em>to the dark.</em></h2>
+      <p class="p">The points scatter past the edges of the frame and dim back toward eigengrau. The study ends where it began.</p>
+    </div>
+  </section>
+</main>
+
+<!-- ================= EDITORIAL (opaque) ================= -->
+<div class="sheet">
+  <section class="block">
+    <div class="eyebrow rv">the method · how it's made</div>
+    <h2 class="h-sec rv d1">One draw call,<br><em>all motion on the GPU.</em></h2>
+    <p class="sub rv d2">Nothing here is a video. Every frame, the same sixty thousand points are repositioned by a vertex shader — the CPU never touches a single coordinate. That is why it stays smooth.</p>
+
+    <div class="method">
+      <div class="mcard rv d1"><div class="n">01</div><h4>Shape targets</h4><p>Each point carries three baked positions — a <code>sphere</code>, a <code>torus</code>, and a random <code>scatter</code>. Scroll mixes between them with smoothstep windows.</p></div>
+      <div class="mcard rv d1"><div class="n">02</div><h4>Curl-noise flow</h4><p>A divergence-free field built from <code>simplex noise</code> derivatives. It swirls without compressing — fluid, never clumping. Amplitude peaks during Flux.</p></div>
+      <div class="mcard rv d2"><div class="n">03</div><h4>Cursor force</h4><p>The mouse is unprojected to world space and pushed into the shader as <code>uMouse</code>. Points within reach are shoved outward; a click adds an impulse.</p></div>
+      <div class="mcard rv d2"><div class="n">04</div><h4>Additive bloom</h4><p>Points draw with additive blending so overlaps glow, then an <code>UnrealBloomPass</code> blooms the brightest cores into halos.</p></div>
+    </div>
+
+    <div class="specs">
+      <div class="spec rv"><div class="n"><span data-count="60">0</span><span class="u">k</span></div><div class="l">Points in the field</div></div>
+      <div class="spec rv d1"><div class="n"><span data-count="1">0</span><span class="u">draw call</span></div><div class="l">Single Points mesh</div></div>
+      <div class="spec rv d2"><div class="n"><span data-count="5">0</span><span class="u">phases</span></div><div class="l">Driven by scroll only</div></div>
+      <div class="spec rv d3"><div class="n"><span data-count="0">0</span><span class="u">assets</span></div><div class="l">Fully procedural</div></div>
+    </div>
+  </section>
+
+  <footer>
+    <div class="ft-top">
+      <div class="ft-mark">Eigengrau</div>
+      <div class="ft-note">A generative study in emergence — built in a single file with Three.js &amp; GSAP. Move, click, and scroll to disturb the field.</div>
+    </div>
+    <div class="ft-base">
+      <span>© Eigengrau — a design study</span>
+      <span>WebGL · curl-noise · additive bloom</span>
+    </div>
+  </footer>
+</div>
+
+<!-- GSAP for UI choreography only (the field is driven directly by scroll for tightness) -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js"></script>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+const reduce = matchMedia('(prefers-reduced-motion:reduce)').matches;
+const isMobile = matchMedia('(max-width:820px)').matches;
+// Performance budget: fewer points + lower DPR on small / reduced-motion devices.
+const COUNT = reduce ? 18000 : (isMobile ? 22000 : 60000);
+const DPR = Math.min(window.devicePixelRatio || 1, isMobile ? 1.0 : 1.5);
+
+const canvas = document.getElementById('gl');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias:false, alpha:true, powerPreference:'high-performance' });
+renderer.setPixelRatio(DPR);
+renderer.setSize(innerWidth, innerHeight);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(55, innerWidth/innerHeight, 0.1, 100);
+camera.position.set(0, 0, 6);
+
+/* ---------- build the particle geometry: 3 baked shape targets ---------- */
+const pos     = new Float32Array(COUNT*3);  // sphere   (target 0)
+const posT    = new Float32Array(COUNT*3);  // torus    (target 1)
+const posS    = new Float32Array(COUNT*3);  // scatter  (target 2)
+const seed    = new Float32Array(COUNT);    // per-point randomness
+
+const R = 2.0;            // sphere radius
+const tR = 2.0, tr = 0.62; // torus radii
+const golden = Math.PI * (3 - Math.sqrt(5)); // for an even fibonacci sphere
+
+for (let i=0;i<COUNT;i++){
+  // even sphere via the fibonacci spiral — no clustering at the poles
+  const y = 1 - (i/(COUNT-1))*2;
+  const rad = Math.sqrt(Math.max(0,1-y*y));
+  const th = golden*i;
+  pos[i*3]   = Math.cos(th)*rad*R;
+  pos[i*3+1] = y*R;
+  pos[i*3+2] = Math.sin(th)*rad*R;
+
+  // torus
+  const u = Math.random()*Math.PI*2, v = Math.random()*Math.PI*2;
+  posT[i*3]   = (tR + tr*Math.cos(v))*Math.cos(u);
+  posT[i*3+1] = tr*Math.sin(v);
+  posT[i*3+2] = (tR + tr*Math.cos(v))*Math.sin(u);
+
+  // scatter — a soft random shell so dissolution flings points outward
+  const dir = new THREE.Vector3(Math.random()*2-1, Math.random()*2-1, Math.random()*2-1).normalize();
+  const mag = 3.2 + Math.random()*3.5;
+  posS[i*3]   = dir.x*mag;
+  posS[i*3+1] = dir.y*mag*0.7;
+  posS[i*3+2] = dir.z*mag;
+
+  seed[i] = Math.random();
+}
+
+const geo = new THREE.BufferGeometry();
+geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));   // base (sphere)
+geo.setAttribute('aTorus',   new THREE.BufferAttribute(posT, 3));
+geo.setAttribute('aScatter', new THREE.BufferAttribute(posS, 3));
+geo.setAttribute('aSeed',    new THREE.BufferAttribute(seed, 1));
+
+/* ---------- shader uniforms ---------- */
+const uniforms = {
+  uTime:    { value: 0 },
+  uProg:    { value: 0 },                       // 0..1 scroll progress
+  uMouse:   { value: new THREE.Vector3(99,99,99) },
+  uMouseF:  { value: 0 },                        // ramps up on click (impulse)
+  uSize:    { value: (isMobile?1.3:1.5) * DPR },
+  uOpacity: { value: 0.17 },                     // master intensity (additive points blow out fast)
+  uColdA:   { value: new THREE.Color('#5fa8ff') }, // emergence cyan-blue
+  uMidA:    { value: new THREE.Color('#9b6cff') }, // form violet
+  uWarmA:   { value: new THREE.Color('#ff7a52') }, // flux/dissolve coral
+};
+
+/* Vertex shader: simplex noise -> curl flow + shape morph + mouse force.
+   GLSL simplex noise is the classic Ashima/Gustavson implementation. */
+const vert = /* glsl */`
+precision highp float;
+attribute vec3 aTorus;
+attribute vec3 aScatter;
+attribute float aSeed;
+uniform float uTime, uProg, uSize, uMouseF;
+uniform vec3 uMouse, uColdA, uMidA, uWarmA;
+varying vec3 vColor;
+varying float vGlow;
+
+// ---- Ashima 3D simplex noise ----
+vec4 permute(vec4 x){return mod(((x*34.0)+1.0)*x,289.0);}
+vec4 taylorInvSqrt(vec4 r){return 1.79284291400159 - 0.85373472095314 * r;}
+float snoise(vec3 v){
+  const vec2 C=vec2(1.0/6.0,1.0/3.0); const vec4 D=vec4(0.0,0.5,1.0,2.0);
+  vec3 i=floor(v+dot(v,C.yyy)); vec3 x0=v-i+dot(i,C.xxx);
+  vec3 g=step(x0.yzx,x0.xyz); vec3 l=1.0-g; vec3 i1=min(g.xyz,l.zxy); vec3 i2=max(g.xyz,l.zxy);
+  vec3 x1=x0-i1+1.0*C.xxx; vec3 x2=x0-i2+2.0*C.xxx; vec3 x3=x0-1.0+3.0*C.xxx;
+  i=mod(i,289.0);
+  vec4 p=permute(permute(permute(i.z+vec4(0.0,i1.z,i2.z,1.0))+i.y+vec4(0.0,i1.y,i2.y,1.0))+i.x+vec4(0.0,i1.x,i2.x,1.0));
+  float n_=1.0/7.0; vec3 ns=n_*D.wyz-D.xzx;
+  vec4 j=p-49.0*floor(p*ns.z*ns.z);
+  vec4 x_=floor(j*ns.z); vec4 y_=floor(j-7.0*x_);
+  vec4 x=x_*ns.x+ns.yyyy; vec4 y=y_*ns.x+ns.yyyy; vec4 h=1.0-abs(x)-abs(y);
+  vec4 b0=vec4(x.xy,y.xy); vec4 b1=vec4(x.zw,y.zw);
+  vec4 s0=floor(b0)*2.0+1.0; vec4 s1=floor(b1)*2.0+1.0; vec4 sh=-step(h,vec4(0.0));
+  vec4 a0=b0.xzyw+s0.xzyw*sh.xxyy; vec4 a1=b1.xzyw+s1.xzyw*sh.zzww;
+  vec3 p0=vec3(a0.xy,h.x); vec3 p1=vec3(a0.zw,h.y); vec3 p2=vec3(a1.xy,h.z); vec3 p3=vec3(a1.zw,h.w);
+  vec4 norm=taylorInvSqrt(vec4(dot(p0,p0),dot(p1,p1),dot(p2,p2),dot(p3,p3)));
+  p0*=norm.x; p1*=norm.y; p2*=norm.z; p3*=norm.w;
+  vec4 m=max(0.6-vec4(dot(x0,x0),dot(x1,x1),dot(x2,x2),dot(x3,x3)),0.0); m=m*m;
+  return 42.0*dot(m*m,vec4(dot(p0,x0),dot(p1,x1),dot(p2,x2),dot(p3,x3)));
+}
+vec3 snoiseVec3(vec3 x){
+  return vec3(snoise(x), snoise(x+vec3(123.4,98.7,-45.6)), snoise(x+vec3(-67.8,11.2,77.3)));
+}
+// divergence-free curl, forward differences (cheap: 4 noise-vec samples)
+vec3 curl(vec3 p){
+  const float e=0.18; const float n=1.0/e;
+  vec3 p0=snoiseVec3(p);
+  vec3 px=snoiseVec3(p+vec3(e,0.0,0.0));
+  vec3 py=snoiseVec3(p+vec3(0.0,e,0.0));
+  vec3 pz=snoiseVec3(p+vec3(0.0,0.0,e));
+  float x=(py.z-p0.z)-(pz.y-p0.y);
+  float y=(pz.x-p0.x)-(px.z-p0.z);
+  float z=(px.y-p0.y)-(py.x-p0.x);
+  return vec3(x,y,z)*n;
+}
+
+void main(){
+  float p = uProg;
+
+  // ---- morph between the three baked targets ----
+  float s01 = smoothstep(0.06, 0.40, p);   // sphere -> torus
+  float s12 = smoothstep(0.55, 0.92, p);   // torus  -> scatter
+  vec3 shape = mix(mix(position, aTorus, s01), aScatter, s12);
+
+  // ---- curl-noise flow, amplitude bumps during the Flux phase ----
+  float flux = smoothstep(0.40,0.62,p) * (1.0 - smoothstep(0.80,1.0,p)); // 0..1 bump
+  float amp  = 0.12 + 1.35*flux;
+  float ns   = 0.42;
+  vec3 flow  = curl(shape*ns + vec3(0.0, uTime*0.06, aSeed*4.0));
+  vec3 pos   = shape + flow*amp;
+
+  // ---- cursor repulsion (+ click impulse via uMouseF) ----
+  vec3 toM = pos - uMouse;
+  float d  = length(toM);
+  float force = (0.5 + uMouseF*3.0) / (d*d + 0.5);
+  pos += normalize(toM + 1e-4) * force * smoothstep(2.6, 0.0, d);
+
+  // ---- colour journey: cold -> violet -> warm, brightening then dimming ----
+  vec3 col = mix(uColdA, uMidA, smoothstep(0.0,0.5,p));
+  col = mix(col, uWarmA, smoothstep(0.5,1.0,p));
+  float radial = clamp(length(shape)/3.0, 0.0, 1.0);
+  col *= 0.5 + 0.5*radial;                            // edges hotter than core
+  float wake = 0.16 + 0.84*smoothstep(0.0,0.20,p);   // faint dusting even in the void, brightening on scroll
+  float fade = 1.0 - smoothstep(0.86,1.0,p)*0.7;     // dim into dissolution
+  float bright = wake*fade;
+  vColor = col;
+  vGlow  = bright;
+
+  vec4 mv = modelViewMatrix * vec4(pos,1.0);
+  gl_Position = projectionMatrix * mv;
+  // perspective-scaled point size, with a little per-point variance
+  gl_PointSize = uSize * (0.6 + aSeed*0.9) * (1.0 + flux*0.4) * (60.0/-mv.z);
+}`;
+
+const frag = /* glsl */`
+precision highp float;
+uniform float uOpacity;
+varying vec3 vColor;
+varying float vGlow;
+void main(){
+  // round, soft-edged point
+  vec2 uv = gl_PointCoord - 0.5;
+  float r = length(uv);
+  if(r > 0.5) discard;
+  float a = smoothstep(0.5, 0.0, r);
+  gl_FragColor = vec4(vColor * vGlow, a * vGlow * uOpacity);
+}`;
+
+const mat = new THREE.ShaderMaterial({
+  uniforms, vertexShader:vert, fragmentShader:frag,
+  transparent:true, depthWrite:false, depthTest:false,
+  blending:THREE.AdditiveBlending,
+});
+const points = new THREE.Points(geo, mat);
+scene.add(points);
+
+/* ---------- post: bloom (skip on reduced-motion to save cycles) ---------- */
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+let bloom = null;
+if(!reduce){
+  // strength, radius, threshold — gentle, high threshold so only the hottest cores bloom (not the whole mass)
+  bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.5, 0.6, 0.45);
+  composer.addPass(bloom);
+}
+composer.setPixelRatio(DPR);
+composer.setSize(innerWidth, innerHeight);
+
+/* ---------- resize ---------- */
+addEventListener('resize', ()=>{
+  camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+  if(bloom) bloom.setSize(innerWidth, innerHeight);
+  measureStage();
+});
+
+/* ---------- mouse: unproject to the z=0 plane so force is in world space ---------- */
+const ndc = new THREE.Vector2(99,99);
+const ray = new THREE.Raycaster();
+const plane = new THREE.Plane(new THREE.Vector3(0,0,1), 0);
+const hit = new THREE.Vector3();
+let parX=0, parY=0; // camera parallax targets
+addEventListener('pointermove', e=>{
+  ndc.x = (e.clientX/innerWidth)*2-1;
+  ndc.y = -(e.clientY/innerHeight)*2+1;
+  parX = ndc.x; parY = ndc.y;
+});
+addEventListener('pointerleave', ()=>{ ndc.set(99,99); });
+// click sends an impulse through the field
+addEventListener('pointerdown', ()=>{ if(window.gsap){ uniforms.uMouseF.value = 1; gsap.to(uniforms.uMouseF,{value:0,duration:1.1,ease:'power3.out'}); } });
+
+/* ---------- scroll progress + chapter overlays ---------- */
+const stage = document.getElementById('stage');
+const chapters = [...document.querySelectorAll('.chapter')];
+const chWins = chapters.map(c=>[parseFloat(c.dataset.from), parseFloat(c.dataset.to)]);
+const PHASES = ['Void','Emergence','Form','Flux','Dissolution'];
+let stageTop=0, stageRange=1;
+function measureStage(){ stageTop = stage.offsetTop; stageRange = Math.max(1, stage.offsetHeight - innerHeight); }
+measureStage(); addEventListener('load', measureStage);
+
+let targetProg=0, smoothProg=0, lastMask='';
+const hud=document.getElementById('hud'), hudPhase=document.getElementById('hudPhase'),
+  hudIdx=document.getElementById('hudIdx'), hint=document.getElementById('hint');
+
+function onScroll(){
+  targetProg = Math.max(0, Math.min(1, (scrollY - stageTop)/stageRange));
+  hint.classList.toggle('hide', scrollY > innerHeight*0.5);
+}
+addEventListener('scroll', onScroll, {passive:true}); onScroll();
+
+/* ---------- render loop ---------- */
+const clock = new THREE.Clock();
+let frames=0, fpsT=0, fps=0;
+const hudPts=document.getElementById('hudPts'), hudFps=document.getElementById('hudFps');
+hudPts.textContent = (COUNT/1000).toFixed(0)+'k';
+
+function frame(){
+  const dt = clock.getDelta();
+  uniforms.uTime.value += dt;
+
+  // ease scroll progress for a filmic, non-mechanical feel
+  smoothProg += (targetProg - smoothProg) * 0.06;
+  uniforms.uProg.value = smoothProg;
+
+  // update world-space mouse (only when pointer is on screen)
+  if(ndc.x < 90){
+    ray.setFromCamera(ndc, camera);
+    ray.ray.intersectPlane(plane, hit);
+    if(hit) uniforms.uMouse.value.copy(hit);
+  } else {
+    uniforms.uMouse.value.set(99,99,99);
+  }
+
+  // gentle auto-rotation + mouse parallax on the whole field
+  if(!reduce){
+    points.rotation.y += dt*0.04;
+    points.rotation.x = Math.sin(uniforms.uTime.value*0.1)*0.05;
+    camera.position.x += (parX*0.6 - camera.position.x)*0.04;
+    camera.position.y += (parY*0.4 - camera.position.y)*0.04;
+  }
+  // dolly: pull in gently for Form, back out for Dissolution
+  const z = 6.6 - 0.9*Math.sin(smoothProg*Math.PI);
+  camera.position.z += (z - camera.position.z)*0.05;
+  camera.lookAt(0,0,0);
+
+  // chapter overlay visibility (write only on change)
+  const mask = chWins.map(([a,b])=> targetProg>=a && targetProg<b ? 1:0).join('');
+  if(mask!==lastMask){
+    chapters.forEach((c,i)=> c.classList.toggle('on', mask[i]==='1'));
+    lastMask = mask;
+  }
+  // phase label for the HUD
+  let ph = Math.min(PHASES.length-1, Math.floor(smoothProg*5 + 0.001));
+  if(hudPhase.textContent !== PHASES[ph]){ hudPhase.textContent = PHASES[ph]; hudIdx.textContent = '0'+ph; }
+
+  // fps meter
+  frames++; fpsT += dt;
+  if(fpsT >= 0.5){ fps = Math.round(frames/fpsT); frames=0; fpsT=0; hudFps.textContent = fps; }
+
+  composer.render();
+  requestAnimationFrame(frame);
+}
+
+/* ---------- editorial reveals + counters (no dependency) ---------- */
+const io = new IntersectionObserver(es=>es.forEach(e=>{ if(e.isIntersecting){ e.target.classList.add('in'); io.unobserve(e.target);} }),{threshold:.18});
+document.querySelectorAll('.rv').forEach(el=>io.observe(el));
+const cio = new IntersectionObserver(es=>es.forEach(e=>{ if(!e.isIntersecting) return; cio.unobserve(e.target);
+  const tg=+e.target.dataset.count, t0=performance.now();
+  (function st(now){ const k=Math.min(1,(now-t0)/1400), v=tg*(1-Math.pow(1-k,3));
+    e.target.textContent=Math.round(v); if(k<1) requestAnimationFrame(st); })(t0);
+}),{threshold:.6});
+document.querySelectorAll('[data-count]').forEach(el=>cio.observe(el));
+
+/* ---------- custom cursor ---------- */
+if(!isMobile){
+  const dot=document.getElementById('cdot'), ring=document.getElementById('cring');
+  let mx=innerWidth/2,my=innerHeight/2,rx=mx,ry=my;
+  addEventListener('mousemove',e=>{ mx=e.clientX;my=e.clientY; dot.style.transform=`translate(${mx}px,${my}px) translate(-50%,-50%)`; });
+  (function l(){ rx+=(mx-rx)*.18; ry+=(my-ry)*.18; ring.style.transform=`translate(${rx}px,${ry}px) translate(-50%,-50%)`; requestAnimationFrame(l); })();
+  document.querySelectorAll('a,.mcard').forEach(el=>{ el.addEventListener('mouseenter',()=>ring.classList.add('big')); el.addEventListener('mouseleave',()=>ring.classList.remove('big')); });
+}
+
+/* ---------- boot: warm up a frame, then reveal ---------- */
+const loader=document.getElementById('loader'), ldFill=document.getElementById('ldFill'), ldPct=document.getElementById('ldPct');
+let pct=0;
+const warm = setInterval(()=>{ pct=Math.min(100, pct+ Math.random()*26); ldFill.style.width=pct+'%'; ldPct.textContent=Math.round(pct)+'%';
+  if(pct>=100){ clearInterval(warm);
+    requestAnimationFrame(()=>{ frame();
+      setTimeout(()=>{ loader.classList.add('done');
+        if(window.gsap){ gsap.from('.topbar',{y:-20,opacity:0,duration:1,ease:'power3.out'}); gsap.from('.hud,.hint',{opacity:0,duration:1.4,delay:.3}); }
+      }, 300);
+    });
+  }
+}, 120);
+</script>
+</body>
+</html>
